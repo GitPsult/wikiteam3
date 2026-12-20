@@ -148,10 +148,6 @@ class PatchrightSession(requests.Session):
         browser = self._playwright.chromium.launch(**launch_kwargs)
         self._resources.callback(browser.close)
 
-        user_agent = self.random_user_agent() if self.random_user_agent else self.headers.get("User-Agent")
-        if isinstance(user_agent, bytes):
-            user_agent = user_agent.decode("latin-1")
-
         extra_headers = {
             k: v.decode("latin-1") if isinstance(v, bytes) else str(v)
             for k, v in self.headers.items()
@@ -160,7 +156,6 @@ class PatchrightSession(requests.Session):
 
         context_kwargs = {
             "ignore_https_errors": not bool(self.verify),
-            "user_agent": user_agent,
             "extra_http_headers": extra_headers,
         }
         if isinstance(self.auth, tuple) and len(self.auth) == 2:
@@ -169,6 +164,9 @@ class PatchrightSession(requests.Session):
                 "password": str(self.auth[1]),
             }
 
+        # The browser keeps Chrome's own User-Agent: Cloudflare only honours a clearance
+        # cookie for requests whose User-Agent matches the browser that solved the challenge.
+        # Plain requests still send the session's User-Agent header (see send()).
         context = browser.new_context(**context_kwargs)
         self._resources.callback(context.close)
 
@@ -202,12 +200,17 @@ class PatchrightSession(requests.Session):
         finally:
             cdp.detach()
 
-    def render_html(self, url: str, *, timeout: float = 30) -> Optional[str]:
-        """Navigate the reused background tab to solve JS/Cloudflare challenges."""
+    def render_html(self, url: str, *, timeout: float = 30, browser_user_agent: bool = False) -> Optional[str]:
+        """Navigate the reused background tab to solve JS/Cloudflare challenges.
+
+        With browser_user_agent, the tab uses Chrome's own User-Agent even if a random one is configured.
+        """
         # Initialize browser/page outside the error handler so launch/install errors surface directly.
         page = self._ensure_page()
-        if self.random_user_agent:
+        if self.random_user_agent and not browser_user_agent:
             page.set_extra_http_headers({"User-Agent": self.random_user_agent()})
+        elif self.random_user_agent:
+            page.set_extra_http_headers({})
         deadline = time.monotonic() + timeout
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
@@ -292,6 +295,10 @@ class PatchrightSession(requests.Session):
                 raise requests.exceptions.ContentDecodingError(message, request=request) from None
             raise requests.exceptions.ConnectionError(message, request=request) from None
 
+    @staticmethod
+    def _is_challenge(response: requests.Response) -> bool:
+        return response.status_code == 403 and response.headers.get("cf-mitigated") == "challenge"
+
     def send(self, request: requests.PreparedRequest, **kwargs) -> requests.Response:
         allow_redirects = kwargs.get("allow_redirects", True)
         timeout_ms = _timeout_to_ms(kwargs.get("timeout"))
@@ -311,6 +318,7 @@ class PatchrightSession(requests.Session):
 
         retries = self.retries if self._retry_enabled else 0
         attempt = 0
+        challenge_solved = False
         while True:
             try:
                 response = self._fetch(
@@ -328,6 +336,15 @@ class PatchrightSession(requests.Session):
                 if "aborted" in str(error) or "ECONNRESET" in str(error):
                     headers["Accept-Encoding"] = "identity"
             else:
+                if self._is_challenge(response) and not challenge_solved:
+                    # A challenge on a host the browser has not cleared yet (e.g. a separate
+                    # media CDN such as static.wikia.nocookie.net): solve it once in the browser
+                    # tab, then repeat the request with Chrome's own User-Agent, which the
+                    # clearance cookie is bound to.
+                    challenge_solved = True
+                    self.render_html(request.url, browser_user_agent=True)
+                    headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+                    continue
                 if not self._retry_enabled or response.status_code not in _RETRYABLE_STATUS_CODES:
                     return dispatch_hook("response", request.hooks, response, **kwargs)
                 failure = requests.exceptions.RetryError(
